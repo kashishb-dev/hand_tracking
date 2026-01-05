@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Doctor Strange Portal Interaction - Enhanced</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: #000;
+      overflow: hidden;
+      font-family: 'Courier New', Courier, monospace;
+    }
+
+    #container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: #000;
+    }
+
+    #input_video {
+      display: none;
+    }
+
+    #output_canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      transform: scaleX(-1);
+    }
+
+    #loading {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      color: #ffaa00;
+      font-size: 18px;
+      text-align: center;
+      background: rgba(0, 0, 0, 0.85);
+      padding: 40px;
+      border-radius: 100%;
+      border: 2px solid #ffaa00;
+      box-shadow: 0 0 30px #ffaa00;
+      z-index: 10;
+      width: 180px;
+      height: 180px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      backdrop-filter: blur(5px);
+    }
+
+    .spinner {
+      width: 50px;
+      height: 50px;
+      border: 3px solid rgba(255, 170, 0, 0.3);
+      border-top: 3px solid #ffaa00;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+      margin-bottom: 20px;
+    }
+
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+
+<body>
+  <div id="container">
+    <div id="loading">
+      <div class="spinner"></div>
+      <div>
+        SUMMONING<br />
+        ELDRIITCH<br />
+        FORCES
+      </div>
+    </div>
+
+    <video id="input_video" playsinline></video>
+    <canvas id="output_canvas"></canvas>
+  </div>
+
+  <script>
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const loadingElement = document.getElementById('loading');
+
+    let isModelLoaded = false;
+    let globalTime = 0;
+
+    function getDistance(p1, p2) {
+      return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+    }
+
+    function noise(t) {
+      return Math.sin(t) + Math.sin(t * 1.5) * 0.5;
+    }
+
+    class HandEntity {
+      constructor() {
+        this.x = 0;
+        this.y = 0;
+        this.targetX = 0;
+        this.targetY = 0;
+
+        this.vx = 0;
+        this.vy = 0;
+        this.speed = 0;
+
+        this.openness = 0;
+        this.smoothedOpenness = 0;
+
+        this.presence = 0;
+        this.activeFrame = false;
+
+        this.landmarks = null;
+        this.history = [];
+      }
+
+      update() {
+        const targetPresence = this.activeFrame ? 1.0 : 0.0;
+        this.presence += (targetPresence - this.presence) * 0.1;
+
+        if (this.presence > 0.01) {
+          const prevX = this.x;
+          const prevY = this.y;
+
+          this.x += (this.targetX - this.x) * 0.2;
+          this.y += (this.targetY - this.y) * 0.2;
+
+          this.vx = this.x - prevX;
+          this.vy = this.y - prevY;
+          this.speed = Math.hypot(this.vx, this.vy);
+
+          this.smoothedOpenness += (this.openness - this.smoothedOpenness) * 0.15;
+
+          if (this.speed > 2 || globalTime % 5 === 0) {
+            this.history.push({
+              x: this.x,
+              y: this.y,
+              openness: this.smoothedOpenness,
+              life: 1.0
+            });
+          }
+        }
+
+        for (let i = this.history.length - 1; i >= 0; i--) {
+          this.history[i].life -= 0.05;
+          if (this.history[i].life <= 0) {
+            this.history.splice(i, 1);
+          }
+        }
+
+        this.activeFrame = false;
+      }
+    }
+
+    class Spark {
+      constructor(x, y, type = 'normal') {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = type === 'portal'
+          ? 5 + Math.random() * 8
+          : 2 + Math.random() * 4;
+
+        this.x = x;
+        this.y = y;
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+
+        this.life = 1.0;
+        this.decay = 0.02 + Math.random() * 0.03;
+        this.size = type === 'portal'
+          ? 2 + Math.random() * 4
+          : 1 + Math.random() * 2;
+
+        this.type = type;
+      }
+
+      update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vx *= 0.95;
+        this.vy *= 0.95;
+        this.life -= this.decay;
+        this.size *= 0.95;
+      }
+
+      draw(ctx) {
+        if (this.life <= 0) return;
+
+        const r = 255;
+        const g = this.type === 'portal' ? 240 : 150;
+        const b = this.type === 'portal' ? 200 : 50;
+
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${this.life})`;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    class MagicVisuals {
+      constructor() {
+        this.angle = 0;
+        this.sparks = [];
+      }
+
+      update() {
+        this.angle += 0.02;
+        for (let i = this.sparks.length - 1; i >= 0; i--) {
+          this.sparks[i].update();
+          if (this.sparks[i].life <= 0) {
+            this.sparks.splice(i, 1);
+          }
+        }
+      }
+
+      drawTrail(ctx, x, y, size, life) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.strokeStyle = `rgba(200, 100, 0, ${0.3 * life})`;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, size * 0.8, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawGlyph(ctx, x, y, size, opacity, mode = 'shield', vx = 0, vy = 0, intensity = 0) {
+        if (opacity < 0.01) return;
+
+        const t = globalTime * 0.05;
+        const shake = (Math.random() - 0.5) * (intensity * 10);
+        const distort = 1.0 + noise(t) * 0.05 * intensity;
+
+        ctx.save();
+        ctx.translate(x + shake, y + shake);
+
+        const r = 255;
+        const g = 100 + 100 * intensity;
+        const b = 150 * intensity;
+        const baseColor = `rgba(${r}, ${Math.floor(g)}, ${Math.floor(b)}`;
+
+        const gradient = ctx.createRadialGradient(
+          0, 0, size * 0.2,
+          0, 0, size * 0.9 * distort
+        );
+
+        gradient.addColorStop(0, `${baseColor}, 0)`);
+        gradient.addColorStop(0.5, `${baseColor}, ${0.4 * opacity})`);
+        gradient.addColorStop(1, `${baseColor}, 0)`);
+
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(0, 0, size * distort, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      drawSparks(ctx) {
+        this.sparks.forEach(s => s.draw(ctx));
+      }
+
+      addSpark(x, y, radius, type) {
+        const angle = Math.random() * Math.PI * 2;
+        const r = radius * (0.8 + Math.random() * 0.2);
+        this.sparks.push(
+          new Spark(
+            x + Math.cos(angle) * r,
+            y + Math.sin(angle) * r,
+            type
+          )
+        );
+      }
+    }
+
+    const handsData = [new HandEntity(), new HandEntity()];
+    const visuals = new MagicVisuals();
+
+    let portalMix = 0;
+    let portalX = 0;
+    let portalY = 0;
+    let portalCharge = 0;
+
+    const PORTAL_CHARGE_TIME = 60;
+
+    function onResults(results) {
+      globalTime++;
+
+      if (!isModelLoaded) {
+        isModelLoaded = true;
+        loadingElement.style.display = 'none';
+        canvasElement.width = window.innerWidth;
+        canvasElement.height = window.innerHeight;
+      }
+
+      const img = results.image;
+      const sw = canvasElement.width;
+      const sh = canvasElement.height;
+      const iw = img.width;
+      const ih = img.height;
+
+      const sr = sw / sh;
+      const ir = iw / ih;
+
+      let dw, dh, ox, oy;
+
+      if (sr > ir) {
+        dw = sw;
+        dh = sw / ir;
+        ox = 0;
+        oy = (sh - dh) / 2;
+      } else {
+        dh = sh;
+        dw = sh * ir;
+        oy = 0;
+        ox = (sw - dw) / 2;
+      }
+
+      canvasCtx.drawImage(img, ox, oy, dw, dh);
+      canvasCtx.fillStyle = 'rgba(10, 5, 0, 0.6)';
+      canvasCtx.fillRect(0, 0, sw, sh);
+
+      const toScreen = lm => ({
+        x: lm.x * dw + ox,
+        y: lm.y * dh + oy
+      });
+
+      if (results.multiHandLandmarks) {
+        for (let i = 0; i < results.multiHandLandmarks.length && i < 2; i++) {
+          const lm = results.multiHandLandmarks[i];
+          const h = handsData[i];
+
+          h.activeFrame = true;
+          h.landmarks = lm;
+
+          const wrist = toScreen(lm[0]);
+          const mcp = toScreen(lm[9]);
+          const thumb = toScreen(lm[4]);
+          const index = toScreen(lm[8]);
+
+          h.targetX = (wrist.x + mcp.x) / 2;
+          h.targetY = (wrist.y + mcp.y) / 2;
+
+          const scale = getDistance(wrist, mcp);
+          const pinch = getDistance(thumb, index);
+
+          let open = (pinch / scale - 0.3) / 1.2;
+          h.openness = Math.max(0, Math.min(1, open));
+        }
+      }
+
+      handsData.forEach(h => h.update());
+      visuals.update();
+    }
+
+    const hands = new Hands({
+      locateFile: file =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+      onFrame: async () => {
+        await hands.send({ image: videoElement });
+      },
+      width: 1280,
+      height: 720
+    });
+
+    camera.start();
+
+    window.addEventListener('resize', () => {
+      canvasElement.width = window.innerWidth;
+      canvasElement.height = window.innerHeight;
+    });
+  </script>
+</body>
+</html>
